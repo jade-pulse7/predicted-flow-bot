@@ -42,4 +42,16 @@ Order ids are `mf1.<commit8>.<seq>`; `seq` is incremented and persisted before e
 repeat. HTTP 429 is handled by sleeping `Retry-After` (capped at 30s) and skipping that symbol for the run.
 If the venue rejects short orders, the bot sets a flag in state and stays long/flat only.
 
+## Tests
+
+The moving-average signal rule (`compute_signal` in `python/bot.py`) has an offline,
+deterministic test suite using only the Python standard library:
+
+    python3 tests/test_bot.py
+
+It checks the three signal regimes (rising closes -> `long`, falling closes -> `short`,
+perfectly flat closes -> neutral `flat`), that fewer than `SLOW_WINDOW` (48) closes yield
+`None`, and that only the trailing 12/48 closes are used. Exit code 0 and a one-line
+`PASS n/n tests: ...` summary on success; non-zero on failure.
+
 Paper trading only. No real money.
