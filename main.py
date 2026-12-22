@@ -47,6 +47,7 @@ def main() -> int:
         print(f"error: failed to copy {src} -> {dst}: {exc}", file=sys.stderr)
         return 1
 
+    print(f"copied {len(raw)} bytes: {src} -> {dst}")
     return 0
 
 

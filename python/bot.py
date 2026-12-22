@@ -305,10 +305,12 @@ def place_order(
         result["ok"] = True
     elif status == 429:
         retry_raw = header_get(resp_headers, "Retry-After")
-        try:
-            wait_s = float(retry_raw) if retry_raw is not None else 1.0
-        except (TypeError, ValueError):
-            wait_s = 1.0
+        wait_s = 5.0
+        if retry_raw is not None:
+            try:
+                wait_s = float(int(str(retry_raw).strip()))
+            except (TypeError, ValueError):
+                wait_s = 5.0
         wait_s = max(0.0, min(30.0, wait_s))
         log(f"{symbol}: order {client_order_id} rate limited (429); sleeping {wait_s:.1f}s then skipping symbol")
         result["rate_limited"] = True

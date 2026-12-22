@@ -16,8 +16,8 @@ Sandbox entrypoint (offline, no network, stdlib only):
     python3 main.py
 
 It copies `PREDICTED.json` from `MAKEFUN_BOT_DIR` (default `/bot`) into `MAKEFUN_OUTPUT_DIR`
-(default `/output`), validating that the source exists and is valid UTF-8 JSON first. Exit code 0 on
-success, 1 with a one-line error on stderr otherwise.
+(default `/output`), validating that the source exists and is valid UTF-8 JSON first. On success it prints
+`copied <N> bytes: <src> -> <dst>`. Exit code 0 on success, 1 with a one-line error on stderr otherwise.
 
 Live bot, one pass over the symbols per invocation (run it from cron), Python 3.13, stdlib only:
 
@@ -39,7 +39,8 @@ Live bot, one pass over the symbols per invocation (run it from cron), Python 3.
 | `GUARD_AFTER_ISO` | unset | ISO-8601 UTC deadline; after it the run prints a line and exits 0 without trading |
 
 Order ids are `mf1.<commit8>.<seq>`; `seq` is incremented and persisted before each POST so ids never
-repeat. HTTP 429 is handled by sleeping `Retry-After` (capped at 30s) and skipping that symbol for the run.
+repeat. HTTP 429 is handled by sleeping `Retry-After` integer seconds (non-integer or missing values fall
+back to 5s, capped at 30s) and skipping that symbol for the run.
 If the venue rejects short orders, the bot sets a flag in state and stays long/flat only.
 
 ## Tests
