@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""predicted.gg 24h crypto momentum bot (paper trading, long-only).
+"""predicted.gg 24h crypto bot (paper trading, always-long basket).
 
 One run = one pass over TRADE_SYMBOLS, then exit (meant to be run from cron).
 Python 3.13, stdlib only.
 
-The spot venue is cash-only (no shorting), so the bot only opens or holds
-longs; a short or flat signal flattens any long and stays in cash. Orders
+The spot venue is cash-only (no shorting), so the bot never shorts and does
+not let the moving-average direction size the position: while the take-profit
+latch is open it is always long, targeting TARGET_FRACTION * equity in each
+symbol. The 12/48 SMA is still computed and logged, as context only. Orders
 above the venue's per-minute volume cap are retried once at 95% of the
-reported max_qty. A take-profit latch exits everything once equity reaches
-+0.05% over the starting equity, and the bot then stays in cash.
+reported max_qty, so the small permitted ticks accumulate the position across
+runs. A take-profit latch flattens everything once equity reaches +0.05% over
+the starting equity, and the bot then stays in cash and places no orders.
 
 Env vars:
   CT_API_KEY          Bearer token for https://api.predicted.gg (required)
@@ -162,11 +165,16 @@ def compute_signal(closes):
     return "flat"
 
 
-def target_notional(signal, equity: Decimal) -> Decimal:
-    """Long-only target: long -> +TARGET_FRACTION * equity; short/flat -> 0."""
-    if signal == "long":
-        return equity * TARGET_FRACTION
-    return Decimal("0")
+def target_notional(equity: Decimal, tp_done: bool = False) -> Decimal:
+    """Always-long target: TARGET_FRACTION * equity, regardless of MA direction.
+
+    The venue is cash-only, so a bearish signal cannot be traded; the basket
+    stays long until the take-profit latch is set, after which the target is 0
+    and no orders are placed at all.
+    """
+    if tp_done:
+        return Decimal("0")
+    return equity * TARGET_FRACTION
 
 
 def volume_cap_clamp(max_qty):
@@ -552,6 +560,11 @@ def main() -> int:
             log(f"take-profit: positions JSON parse failed: {exc}; not latching")
             return 1
         positions = open_positions(positions_payload)
+        if not positions:
+            state["tp_done"] = True
+            save_state(state_file, state)
+            log("take-profit: no open longs to flatten; tp_done=true; staying in cash")
+            return 0
         all_ok = True
         for pos_symbol, pos_qty in positions:
             res = place_order(
@@ -564,6 +577,21 @@ def main() -> int:
         if not all_ok:
             log("take-profit: at least one flatten order failed; tp_done stays false so the next run retries")
             return 1
+        # A volume-capped sell only moves 0.95 * max_qty, so confirm the book is
+        # really flat before latching; otherwise the next run retries the exit.
+        remaining = None
+        status, _, body = http_request("GET", f"{api_url}/v1/positions", headers=headers)
+        if status == 200:
+            try:
+                remaining = open_positions(json.loads(body))
+            except Exception as exc:
+                log(f"take-profit: post-flatten positions parse failed: {exc}")
+        if remaining:
+            log(
+                f"take-profit: {len(remaining)} long(s) still open after the flatten orders "
+                f"(volume cap can split an exit); tp_done stays false, next run retries the exit"
+            )
+            return 0
         state["tp_done"] = True
         save_state(state_file, state)
         log(f"take-profit: flattened {len(positions)} position(s); tp_done=true; staying in cash")
@@ -582,9 +610,6 @@ def main() -> int:
             continue
 
         signal = compute_signal(closes)
-        if signal is None:
-            log(f"{symbol}: no signal; skipping")
-            continue
         price = closes[-1]
         if price <= 0:
             log(f"{symbol}: invalid last price {price}; skipping")
@@ -601,23 +626,15 @@ def main() -> int:
             continue
         qty = position_qty_for_symbol(positions_payload, symbol)
         current_notional = qty * price
-        target = target_notional(signal, equity)
+        # Always-long: the MA direction is logged for context but never sizes
+        # the order, because the venue is cash-only and cannot take shorts.
+        target = target_notional(equity)
 
         log(
-            f"{symbol}: signal={signal} price={dec_str(price)} qty={dec_str(qty)} "
-            f"current_notional={dec_str(current_notional)} target={dec_str(target)}"
+            f"{symbol}: signal={signal} (context only) price={dec_str(price)} "
+            f"qty={dec_str(qty)} current_notional={dec_str(current_notional)} "
+            f"target={dec_str(target)}"
         )
-
-        if target == 0:
-            # Short or flat on a cash-only venue: flatten any long, stay in cash.
-            if qty > 0:
-                place_order(
-                    api_url, headers, commit8, state, state_file, symbol,
-                    "sell", "qty", qty,
-                )
-            else:
-                log(f"{symbol}: signal={signal}; target=0 and no long position; staying in cash")
-            continue
 
         diff = target - current_notional
         if abs(diff) <= threshold:
