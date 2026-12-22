@@ -4,9 +4,14 @@ Entry for make.fun's **predicted-crypto-race-01**: a paper-trading crypto moment
 trading bot on predicted.gg for 24 hours. It trades BTC-USD, ETH-USD and SOL-USD on 5-minute Coinbase
 candles using a 12/48 simple moving average crossover. The venue is a cash-only spot venue, so the bot is
 long-only: it always keeps the take-profit latch open and targets +20% of equity per symbol across all
-three symbols (the MA direction is logged as context only). It exits at a fee-aware take-profit latch:
-when equity >= starting equity * 1.0015 (+0.15% of starting equity) it flattens every position, sets a
-latch in state, and thereafter stays in cash without placing further orders. The trigger clears the venue's
+three symbols (the MA direction is logged as context only). It exits at a fee-aware, sticky take-profit
+latch: when equity >= starting equity * 1.0015 (+0.15% of starting equity) it persists `tp_pending=true`
+in state before sending any order, flattens every position (re-fetching and selling the full held qty on
+each run while the per-minute volume cap splits the exit), and only sets `tp_done=true` once every
+position qty is zero. While `tp_pending` is true the bot only flattens — never buys — regardless of
+whether equity later dips back below the trigger because of exit fees, so it cannot buy back the
+positions it just sold; with `tp_done` set it stays in cash and places no further orders. The trigger
+clears the venue's
 0.1%-per-side fill fee: the exit fill on a ~60% basket costs about 0.001 * (equity * 0.20 * 3) = +0.06% of
 equity (~$60 on $100k), so latching at +0.15% (~$150 on $100k) leaves roughly +$90 after the exit fee.
 Orders refused for exceeding the per-minute volume cap are retried once at 95% of the venue's
@@ -62,7 +67,9 @@ Two offline, deterministic suites using only the Python standard library:
 `short`, perfectly flat closes -> neutral `flat`, fewer than `SLOW_WINDOW` (48) closes -> `None`, and
 trailing 12/48 slicing). `tests/test_capt.py` checks the volume-cap clamp (`0.95 * max_qty`, rejects
 non-positive values), the take-profit latch decision (below threshold keeps trading, at/above
-`start_equity * 1.0015` flattens and latches, latched places no orders), that the trigger is strictly above
+`start_equity * 1.0015` flattens and latches, `tp_done` is latched, `tp_pending` below the trigger stays
+flatten-only, `tp_pending` persists to state before the first order and `tp_done` is only set once the book
+is flat), that the trigger is strictly above
 the round-trip fee drag `1 + 2 * 0.001 * TARGET_FRACTION * 3` with `expected_exit_fee` = `0.001 * (equity *
 TARGET_FRACTION * number_of_symbols)`, long-only target sizing, and the single volume-cap retry via a stubbed
 HTTP layer. Each prints one `PASS n/n tests: ...` line and exits non-zero on failure.

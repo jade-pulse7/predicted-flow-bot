@@ -126,18 +126,32 @@ def test_target_notional_always_long():
 
 def test_take_profit_below_threshold_keeps_trading():
     start = Decimal("100")
-    assert bot.take_profit_decision(Decimal("100.14"), start, False) == "trade"
-    assert bot.take_profit_decision(Decimal("100"), start, False) == "trade"
-    assert bot.take_profit_decision(Decimal("90"), start, False) == "trade"
-    assert bot.take_profit_decision(Decimal("100.5"), None, False) == "trade"
+    assert bot.take_profit_decision(Decimal("100.14"), start, False, False) == "trade"
+    assert bot.take_profit_decision(Decimal("100"), start, False, False) == "trade"
+    assert bot.take_profit_decision(Decimal("90"), start, False, False) == "trade"
+    assert bot.take_profit_decision(Decimal("100.5"), None, False, False) == "trade"
     return "below start*1.0015 -> trade"
 
 
 def test_take_profit_at_threshold_flattens():
     start = Decimal("100")
-    assert bot.take_profit_decision(Decimal("100.15"), start, False) == "flatten"
-    assert bot.take_profit_decision(Decimal("110"), start, False) == "flatten"
+    assert bot.take_profit_decision(Decimal("100.15"), start, False, False) == "flatten"
+    assert bot.take_profit_decision(Decimal("110"), start, False, False) == "flatten"
     return "at/above start*1.0015 -> flatten"
+
+
+def test_take_profit_pending_below_threshold_flattens():
+    # Sticky latch: once an exit is in progress, a dip below the trigger
+    # (e.g. exit fees) must keep flattening, never go back to "trade".
+    start = Decimal("100")
+    assert bot.take_profit_decision(Decimal("100.14"), start, False, True) == "flatten"
+    assert bot.take_profit_decision(Decimal("100"), start, False, True) == "flatten"
+    assert bot.take_profit_decision(Decimal("90"), start, False, True) == "flatten"
+    assert bot.take_profit_decision(Decimal("100.15"), start, False, True) == "flatten"
+    assert bot.take_profit_decision(Decimal("100.5"), None, False, True) == "flatten"
+    # tp_done still wins over tp_pending.
+    assert bot.take_profit_decision(Decimal("100.14"), start, True, True) == "latched"
+    return "tp_pending=true below trigger -> flatten; tp_done wins -> latched"
 
 
 def test_take_profit_trigger_is_fee_safe():
@@ -157,9 +171,31 @@ def test_take_profit_trigger_is_fee_safe():
 
 def test_take_profit_latched_places_no_orders():
     start = Decimal("100")
-    assert bot.take_profit_decision(Decimal("500"), start, True) == "latched"
-    assert bot.take_profit_decision(Decimal("50"), start, True) == "latched"
-    return "latched -> latched"
+    assert bot.take_profit_decision(Decimal("500"), start, True, False) == "latched"
+    assert bot.take_profit_decision(Decimal("50"), start, True, False) == "latched"
+    assert bot.take_profit_decision(Decimal("500"), start, True, True) == "latched"
+    return "tp_done -> latched"
+
+
+def test_state_tp_pending_default_and_persistence():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "state.json"
+        fresh = bot.load_state(path)
+        assert fresh["tp_done"] is False, fresh
+        assert fresh["tp_pending"] is False, fresh
+        # Legacy state without tp_pending loads as not pending.
+        path.write_text(json.dumps({"seq": 1, "start_equity": "100", "tp_done": False}))
+        legacy = bot.load_state(path)
+        assert legacy["tp_pending"] is False, legacy
+        # Pending survives a reload.
+        path.write_text(json.dumps({"seq": 2, "start_equity": "100", "tp_done": False, "tp_pending": True}))
+        pending = bot.load_state(path)
+        assert pending["tp_pending"] is True and pending["tp_done"] is False, pending
+        # Latched state is always treated as pending too.
+        path.write_text(json.dumps({"seq": 3, "start_equity": "100", "tp_done": True}))
+        done = bot.load_state(path)
+        assert done["tp_done"] is True and done["tp_pending"] is True, done
+    return "tp_pending defaults false, round-trips, true when tp_done"
 
 
 def test_start_equity_recorded_first_time_only():
@@ -265,14 +301,19 @@ FALLING_CANDLES = json.dumps(
 )
 
 
-def _run_main(equity, positions_script, order_status=200, state=None):
-    """Run bot.main() offline; returns (exit_code, order_payloads, log_text, state_on_disk)."""
+def _run_main(equity, positions_script, order_status=200, state=None, snapshot_log=None):
+    """Run bot.main() offline; returns (exit_code, order_payloads, log_text, state_on_disk).
+
+    When snapshot_log is a list, the state file as it stood at each POST /v1/orders
+    is appended to it (used to prove tp_pending is persisted before any order).
+    """
     import contextlib
     import io
     import os
 
     orders = []
     positions = list(positions_script)
+    state_path_holder = {}
 
     def fake_http_request(method, url, headers=None, payload=None, timeout=None):
         if "/v1/account" in url:
@@ -282,6 +323,11 @@ def _run_main(equity, positions_script, order_status=200, state=None):
             return 200, {}, json.dumps({"positions": body})
         if "/v1/orders" in url:
             orders.append(payload)
+            if snapshot_log is not None:
+                sp = state_path_holder.get("path")
+                snapshot_log.append(
+                    json.loads(sp.read_text(encoding="utf-8")) if sp and sp.exists() else None
+                )
             return order_status, {}, "{}"
         if "candles" in url:
             return 200, {}, FALLING_CANDLES
@@ -293,6 +339,7 @@ def _run_main(equity, positions_script, order_status=200, state=None):
     buffer = io.StringIO()
     with tempfile.TemporaryDirectory() as tmp:
         state_path = Path(tmp) / "state.json"
+        state_path_holder["path"] = state_path
         if state is not None:
             state_path.write_text(json.dumps(state), encoding="utf-8")
         os.environ["CT_API_KEY"] = "test-key"
@@ -361,7 +408,80 @@ def test_main_at_threshold_flattens_and_latches():
     assert "flattening all open positions" in logs, logs
     assert "expected_exit_fee=0.6" in logs, logs
     assert saved["tp_done"] is True, saved
-    return "+0.15% -> sell full qty, tp_done=true"
+    assert saved["tp_pending"] is True, saved
+    return "+0.15% -> sell full qty, tp_done=true, tp_pending=true"
+
+
+def test_main_at_threshold_persists_tp_pending_before_orders():
+    state = {"seq": 0, "start_equity": "1000", "tp_done": False}
+    open_longs = [
+        {"symbol": "BTC-USD", "qty": "0.05", "side": "long"},
+        {"symbol": "ETH-USD", "qty": "0.20", "side": "long"},
+    ]
+    snapshots = []
+    code, orders, logs, saved = _run_main(
+        "1001.50", [open_longs, []], state=state, snapshot_log=snapshots
+    )
+    assert code == 0, code
+    assert len(orders) == 2, orders
+    assert all(o["side"] == "sell" for o in orders), orders
+    # tp_pending was already on disk at the moment the first order was POSTed.
+    assert len(snapshots) == 2, snapshots
+    assert snapshots[0]["tp_pending"] is True, snapshots[0]
+    assert snapshots[0]["tp_done"] is False, snapshots[0]
+    assert snapshots[1]["tp_pending"] is True, snapshots[1]
+    assert saved["tp_pending"] is True and saved["tp_done"] is True, saved
+    return "tp_pending persisted before first order; tp_done after flat"
+
+
+def test_main_pending_below_trigger_flattens_only_no_buy():
+    state = {"seq": 5, "start_equity": "1000", "tp_done": False, "tp_pending": True}
+    still_open = [{"symbol": "ETH-USD", "qty": "0.20", "side": "long"}]
+    code, orders, logs, saved = _run_main("1001.41", [still_open, []], state=state)
+    assert code == 0, code
+    assert [(o["symbol"], o["side"], o["qty"]) for o in orders] == [
+        ("ETH-USD", "sell", "0.2")
+    ], orders
+    assert all(o["side"] != "buy" for o in orders), orders
+    assert "tp_pending=true" in logs, logs
+    assert saved["tp_pending"] is True and saved["tp_done"] is True, saved
+    assert saved["seq"] == 6, saved["seq"]
+    return "below trigger + tp_pending -> sell only, then tp_done"
+
+
+def test_main_pending_leftover_never_buys_next_run_below_trigger():
+    # Live incident replay: run 1 crosses the trigger, the volume cap leaves one
+    # long open (tp_done stays false); run 2 is below the trigger after exit fees
+    # and must flatten the leftover, never buy back.
+    state0 = {"seq": 0, "start_equity": "1000", "tp_done": False}
+    two_longs = [
+        {"symbol": "BTC-USD", "qty": "0.05", "side": "long"},
+        {"symbol": "ETH-USD", "qty": "0.20", "side": "long"},
+    ]
+    leftover = [{"symbol": "ETH-USD", "qty": "0.10", "side": "long"}]
+    code1, orders1, logs1, saved1 = _run_main("1001.51", [two_longs, leftover], state=state0)
+    assert code1 == 0, code1
+    assert [o["side"] for o in orders1] == ["sell", "sell"], orders1
+    assert saved1["tp_pending"] is True, saved1
+    assert saved1["tp_done"] is False, saved1
+
+    code2, orders2, logs2, saved2 = _run_main("1001.41", [leftover, []], state=saved1)
+    assert code2 == 0, code2
+    assert all(o["side"] == "sell" for o in orders2), orders2
+    assert len(orders2) == 1 and orders2[0]["qty"] == "0.1", orders2
+    assert "tp_pending=true" in logs2, logs2
+    assert saved2["tp_done"] is True and saved2["tp_pending"] is True, saved2
+    return "run1 partial exit -> run2 below trigger flattens leftover, zero buys"
+
+
+def test_main_pending_with_no_positions_latches_flat():
+    state = {"seq": 2, "start_equity": "1000", "tp_done": False, "tp_pending": True}
+    code, orders, logs, saved = _run_main("900", [[]], state=state)
+    assert code == 0, code
+    assert orders == [], orders
+    assert saved["tp_done"] is True and saved["tp_pending"] is True, saved
+    assert saved["seq"] == 2, saved["seq"]
+    return "tp_pending + flat book -> tp_done, zero orders"
 
 
 def test_main_latched_places_no_orders():
@@ -385,7 +505,8 @@ def test_main_flatten_volume_capped_retries_and_does_not_latch_until_flat():
     # order_status is a single constant, so drive the 422 by hand below.
     assert code == 0, code
     assert saved["tp_done"] is False, saved
-    return "leftover long keeps tp_done=false"
+    assert saved["tp_pending"] is True, saved
+    return "leftover long keeps tp_done=false, tp_pending stays true"
 
 
 def test_main_flatten_volume_cap_retry_math():
@@ -486,8 +607,10 @@ TESTS = [
     ("target_notional_always_long", test_target_notional_always_long),
     ("take_profit_below_threshold_keeps_trading", test_take_profit_below_threshold_keeps_trading),
     ("take_profit_at_threshold_flattens", test_take_profit_at_threshold_flattens),
+    ("take_profit_pending_below_threshold_flattens", test_take_profit_pending_below_threshold_flattens),
     ("take_profit_trigger_is_fee_safe", test_take_profit_trigger_is_fee_safe),
     ("take_profit_latched_places_no_orders", test_take_profit_latched_places_no_orders),
+    ("state_tp_pending_default_and_persistence", test_state_tp_pending_default_and_persistence),
     ("start_equity_recorded_first_time_only", test_start_equity_recorded_first_time_only),
     ("place_order_volume_cap_retries_once_as_qty", test_place_order_volume_cap_retries_once_as_qty),
     ("place_order_volume_cap_retry_uses_refusal_increment", test_place_order_volume_cap_retry_uses_refusal_increment),
@@ -497,6 +620,10 @@ TESTS = [
     ("main_always_long_even_when_signal_is_short", test_main_always_long_even_when_signal_is_short),
     ("main_latch_below_threshold_keeps_trading", test_main_latch_below_threshold_keeps_trading),
     ("main_at_threshold_flattens_and_latches", test_main_at_threshold_flattens_and_latches),
+    ("main_at_threshold_persists_tp_pending_before_orders", test_main_at_threshold_persists_tp_pending_before_orders),
+    ("main_pending_below_trigger_flattens_only_no_buy", test_main_pending_below_trigger_flattens_only_no_buy),
+    ("main_pending_leftover_never_buys_next_run_below_trigger", test_main_pending_leftover_never_buys_next_run_below_trigger),
+    ("main_pending_with_no_positions_latches_flat", test_main_pending_with_no_positions_latches_flat),
     ("main_latched_places_no_orders", test_main_latched_places_no_orders),
     ("main_flatten_leftover_long_keeps_latch_open", test_main_flatten_volume_capped_retries_and_does_not_latch_until_flat),
     ("main_flatten_volume_cap_retry_math", test_main_flatten_volume_cap_retry_math),

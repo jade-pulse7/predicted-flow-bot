@@ -12,6 +12,12 @@ above the venue's per-minute volume cap are retried once at 95% of the
 reported max_qty, so the small permitted ticks accumulate the position across
 runs. A take-profit latch flattens everything once equity reaches +0.15% over
 the starting equity, and the bot then stays in cash and places no orders. The
+latch is STICKY: as soon as the trigger is hit the run persists tp_pending=true
+BEFORE sending any order, and while tp_pending is true the bot only flattens
+(re-fetching positions and selling the full held qty each run) even if equity
+dips back below the trigger because of exit fees; it never buys again. Once
+every position qty is zero tp_done=true is set (tp_pending stays true) and the
+bot places no further orders. The
 trigger is set above the round-trip fee drag: predicted.gg charges 0.1% of
 notional per fill, so exiting a basket sized TARGET_FRACTION * equity in each of
 3 symbols costs about 0.001 * equity * 0.20 * 3 = +0.06% of equity. Latching at
@@ -126,6 +132,7 @@ def default_state() -> dict:
         "short_rejected": False,
         "start_equity": None,
         "tp_done": False,
+        "tp_pending": False,
     }
 
 
@@ -146,6 +153,7 @@ def load_state(path: Path) -> dict:
                 state["short_rejected"] = bool(raw.get("short_rejected", False))
                 state["start_equity"] = raw.get("start_equity")
                 state["tp_done"] = bool(raw.get("tp_done", False))
+                state["tp_pending"] = bool(raw.get("tp_pending", False)) or state["tp_done"]
             else:
                 log(f"state: {path} is not a JSON object; starting fresh")
         except Exception as exc:
@@ -275,10 +283,25 @@ def parse_refusal(body: str):
     return details.get("reason"), details.get("max_qty")
 
 
-def take_profit_decision(equity: Decimal, start_equity, tp_done: bool) -> str:
-    """Return 'latched' (no orders), 'flatten' (take profit and latch), or 'trade'."""
+def take_profit_decision(
+    equity: Decimal,
+    start_equity,
+    tp_done: bool,
+    tp_pending: bool = False,
+) -> str:
+    """Return 'latched', 'flatten', or 'trade'.
+
+    Pure function of (equity, start_equity, tp_done, tp_pending):
+      * 'latched'  when tp_done is true (stay in cash, no orders at all);
+      * 'flatten'  when tp_pending is true (an exit is already in progress, so
+                   keep flattening even if equity fell back below the trigger)
+                   or equity >= start_equity * TAKE_PROFIT_TRIGGER;
+      * 'trade'    otherwise.
+    """
     if tp_done:
         return "latched"
+    if tp_pending:
+        return "flatten"
     if start_equity is not None:
         try:
             start = Decimal(str(start_equity))
@@ -619,31 +642,47 @@ def main() -> int:
     state = load_state(state_file)
     start_equity = ensure_start_equity(state, equity)
     save_state(state_file, state)
-    log(f"take-profit: start_equity={dec_str(start_equity)} equity={dec_str(equity)} tp_done={bool(state.get('tp_done', False))}")
+    tp_done = bool(state.get("tp_done", False))
+    tp_pending = bool(state.get("tp_pending", False))
+    log(
+        f"take-profit: start_equity={dec_str(start_equity)} equity={dec_str(equity)} "
+        f"tp_done={tp_done} tp_pending={tp_pending}"
+    )
 
-    tp_action = take_profit_decision(equity, start_equity, bool(state.get("tp_done", False)))
+    tp_action = take_profit_decision(equity, start_equity, tp_done, tp_pending)
     if tp_action == "latched":
         log("take-profit: latch already set (tp_done=true); staying in cash, no orders placed")
         return 0
     if tp_action == "flatten":
-        trigger = start_equity * TAKE_PROFIT_TRIGGER
-        exit_fee = expected_exit_fee(start_equity, len(symbols))
-        log(
-            f"take-profit: equity={dec_str(equity)} >= trigger={dec_str(trigger)} "
-            f"expected_exit_fee={dec_str(exit_fee)}; flattening all open positions"
-        )
+        if not tp_pending:
+            trigger = start_equity * TAKE_PROFIT_TRIGGER
+            exit_fee = expected_exit_fee(start_equity, len(symbols))
+            log(
+                f"take-profit: equity={dec_str(equity)} >= trigger={dec_str(trigger)} "
+                f"expected_exit_fee={dec_str(exit_fee)}; flattening all open positions"
+            )
+        else:
+            log(
+                f"take-profit: tp_pending=true; flatten-only mode at equity={dec_str(equity)} "
+                f"(below or above trigger does not matter, no buys until flat)"
+            )
+        # Sticky latch: persist tp_pending BEFORE sending any order, so a partial
+        # (volume-capped) exit or a lower equity next run can never buy back in.
+        state["tp_pending"] = True
+        save_state(state_file, state)
         status, _, body = http_request("GET", f"{api_url}/v1/positions", headers=headers)
         if status != 200:
-            log(f"take-profit: GET /v1/positions failed status={status} body={body[:200]}; not latching")
+            log(f"take-profit: GET /v1/positions failed status={status} body={body[:200]}; tp_pending stays true, next run retries")
             return 1
         try:
             positions_payload = json.loads(body)
         except Exception as exc:
-            log(f"take-profit: positions JSON parse failed: {exc}; not latching")
+            log(f"take-profit: positions JSON parse failed: {exc}; tp_pending stays true, next run retries")
             return 1
         positions = open_positions(positions_payload)
         if not positions:
             state["tp_done"] = True
+            state["tp_pending"] = True
             save_state(state_file, state)
             log("take-profit: no open longs to flatten; tp_done=true; staying in cash")
             return 0
@@ -662,10 +701,10 @@ def main() -> int:
                 all_ok = False
                 log(f"take-profit: flatten sell failed for {pos_symbol} qty={dec_str(sell_qty)} status={res.get('status')}")
         if not all_ok:
-            log("take-profit: at least one flatten order failed; tp_done stays false so the next run retries")
+            log("take-profit: at least one flatten order failed; tp_pending stays true and tp_done stays false so the next run retries the exit")
             return 1
         # A volume-capped sell only moves 0.95 * max_qty, so confirm the book is
-        # really flat before latching; otherwise the next run retries the exit.
+        # really flat before latching; otherwise the next run keeps flattening.
         remaining = None
         status, _, body = http_request("GET", f"{api_url}/v1/positions", headers=headers)
         if status == 200:
@@ -673,13 +712,18 @@ def main() -> int:
                 remaining = open_positions(json.loads(body))
             except Exception as exc:
                 log(f"take-profit: post-flatten positions parse failed: {exc}")
+        if remaining is None:
+            log("take-profit: post-flatten positions unavailable; tp_pending stays true and tp_done stays false, next run retries the exit")
+            return 0
         if remaining:
             log(
                 f"take-profit: {len(remaining)} long(s) still open after the flatten orders "
-                f"(volume cap can split an exit); tp_done stays false, next run retries the exit"
+                f"(volume cap can split an exit); tp_pending stays true so the next run "
+                f"keeps flattening and never buys"
             )
             return 0
         state["tp_done"] = True
+        state["tp_pending"] = True
         save_state(state_file, state)
         log(f"take-profit: flattened {len(positions)} position(s); tp_done=true; staying in cash")
         return 0
