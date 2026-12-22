@@ -1,8 +1,14 @@
 #!/usr/bin/env python3
-"""predicted.gg 24h crypto momentum bot (paper trading).
+"""predicted.gg 24h crypto momentum bot (paper trading, long-only).
 
 One run = one pass over TRADE_SYMBOLS, then exit (meant to be run from cron).
 Python 3.13, stdlib only.
+
+The spot venue is cash-only (no shorting), so the bot only opens or holds
+longs; a short or flat signal flattens any long and stays in cash. Orders
+above the venue's per-minute volume cap are retried once at 95% of the
+reported max_qty. A take-profit latch exits everything once equity reaches
++0.05% over the starting equity, and the bot then stays in cash.
 
 Env vars:
   CT_API_KEY          Bearer token for https://api.predicted.gg (required)
@@ -40,6 +46,8 @@ SLOW_WINDOW = 48
 MAX_CLOSES = 120
 TARGET_FRACTION = Decimal("0.20")
 TRADE_THRESHOLD_FRACTION = Decimal("0.10")
+VOLUME_CAP_FRACTION = Decimal("0.95")
+TAKE_PROFIT_TRIGGER = Decimal("1.0005")
 HTTP_TIMEOUT = 20
 
 
@@ -102,6 +110,8 @@ def default_state() -> dict:
         "last_ts": {},
         "last_action": None,
         "short_rejected": False,
+        "start_equity": None,
+        "tp_done": False,
     }
 
 
@@ -120,6 +130,8 @@ def load_state(path: Path) -> dict:
                     state["last_ts"] = last_ts
                 state["last_action"] = raw.get("last_action")
                 state["short_rejected"] = bool(raw.get("short_rejected", False))
+                state["start_equity"] = raw.get("start_equity")
+                state["tp_done"] = bool(raw.get("tp_done", False))
             else:
                 log(f"state: {path} is not a JSON object; starting fresh")
         except Exception as exc:
@@ -132,6 +144,86 @@ def save_state(path: Path, state: dict) -> None:
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     os.replace(tmp, path)
+
+
+# --------------------------------------------------------------------------
+# Pure strategy / order helpers
+# --------------------------------------------------------------------------
+
+def compute_signal(closes):
+    if len(closes) < SLOW_WINDOW:
+        return None
+    fast = sum(closes[-FAST_WINDOW:]) / Decimal(FAST_WINDOW)
+    slow = sum(closes[-SLOW_WINDOW:]) / Decimal(SLOW_WINDOW)
+    if fast > slow:
+        return "long"
+    if fast < slow:
+        return "short"
+    return "flat"
+
+
+def target_notional(signal, equity: Decimal) -> Decimal:
+    """Long-only target: long -> +TARGET_FRACTION * equity; short/flat -> 0."""
+    if signal == "long":
+        return equity * TARGET_FRACTION
+    return Decimal("0")
+
+
+def volume_cap_clamp(max_qty):
+    """Qty to retry with after a volume_cap refusal: 0.95 * max_qty.
+
+    Returns None when max_qty is missing, unparseable, or non-positive.
+    """
+    try:
+        cap = Decimal(str(max_qty))
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+    if cap <= 0:
+        return None
+    clamped = cap * VOLUME_CAP_FRACTION
+    return clamped if clamped > 0 else None
+
+
+def parse_refusal(body: str):
+    """Extract (reason, max_qty) from a venue error body, or (None, None)."""
+    try:
+        data = json.loads(body)
+    except Exception:
+        return None, None
+    if not isinstance(data, dict):
+        return None, None
+    details = data.get("details")
+    if not isinstance(details, dict):
+        return None, None
+    return details.get("reason"), details.get("max_qty")
+
+
+def take_profit_decision(equity: Decimal, start_equity, tp_done: bool) -> str:
+    """Return 'latched' (no orders), 'flatten' (take profit and latch), or 'trade'."""
+    if tp_done:
+        return "latched"
+    if start_equity is not None:
+        try:
+            start = Decimal(str(start_equity))
+        except (InvalidOperation, ValueError, TypeError):
+            start = None
+        if start is not None and start > 0 and equity >= start * TAKE_PROFIT_TRIGGER:
+            return "flatten"
+    return "trade"
+
+
+def ensure_start_equity(state: dict, equity: Decimal) -> Decimal:
+    """Return the run-one starting equity, recording it in state the first time."""
+    raw = state.get("start_equity")
+    if raw is not None:
+        try:
+            start = Decimal(str(raw))
+        except (InvalidOperation, ValueError, TypeError):
+            start = None
+        if start is not None and start > 0:
+            return start
+    state["start_equity"] = dec_str(equity)
+    return equity
 
 
 # --------------------------------------------------------------------------
@@ -193,18 +285,6 @@ def update_closes(state: dict, symbol: str, candles) -> list:
     return closes
 
 
-def compute_signal(closes):
-    if len(closes) < SLOW_WINDOW:
-        return None
-    fast = sum(closes[-FAST_WINDOW:]) / Decimal(FAST_WINDOW)
-    slow = sum(closes[-SLOW_WINDOW:]) / Decimal(SLOW_WINDOW)
-    if fast > slow:
-        return "long"
-    if fast < slow:
-        return "short"
-    return "flat"
-
-
 # --------------------------------------------------------------------------
 # predicted.gg API
 # --------------------------------------------------------------------------
@@ -229,43 +309,67 @@ def parse_equity(account):
     return None
 
 
-def position_qty_for_symbol(payload, symbol: str) -> Decimal:
-    items = []
+def _position_items(payload):
     if isinstance(payload, list):
-        items = payload
-    elif isinstance(payload, dict):
+        return payload
+    if isinstance(payload, dict):
         for key in ("positions", "data", "results", "items"):
             value = payload.get(key)
             if isinstance(value, list):
-                items = value
-                break
-    for pos in items:
+                return value
+    return []
+
+
+def _position_symbol(pos: dict):
+    psym = (
+        pos.get("symbol")
+        or pos.get("product_id")
+        or pos.get("instrument")
+        or pos.get("market")
+    )
+    return None if psym is None else str(psym).upper()
+
+
+def _position_qty(pos: dict):
+    raw = pos.get("qty")
+    if raw is None:
+        raw = pos.get("quantity")
+    if raw is None:
+        raw = pos.get("net_qty")
+    if raw is None:
+        raw = pos.get("position", 0)
+    try:
+        qty = Decimal(str(raw))
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+    side = str(pos.get("side", pos.get("direction", ""))).lower()
+    if side in ("short", "sell") and qty > 0:
+        qty = -qty
+    return qty
+
+
+def position_qty_for_symbol(payload, symbol: str) -> Decimal:
+    for pos in _position_items(payload):
         if not isinstance(pos, dict):
             continue
-        psym = (
-            pos.get("symbol")
-            or pos.get("product_id")
-            or pos.get("instrument")
-            or pos.get("market")
-        )
-        if str(psym).upper() != symbol:
+        if _position_symbol(pos) != symbol:
             continue
-        raw = pos.get("qty")
-        if raw is None:
-            raw = pos.get("quantity")
-        if raw is None:
-            raw = pos.get("net_qty")
-        if raw is None:
-            raw = pos.get("position", 0)
-        try:
-            qty = Decimal(str(raw))
-        except (InvalidOperation, ValueError):
-            continue
-        side = str(pos.get("side", pos.get("direction", ""))).lower()
-        if side in ("short", "sell") and qty > 0:
-            qty = -qty
-        return qty
+        qty = _position_qty(pos)
+        return qty if qty is not None else Decimal("0")
     return Decimal("0")
+
+
+def open_positions(payload):
+    """List of (symbol, qty) for every open long position (qty > 0)."""
+    out = []
+    for pos in _position_items(payload):
+        if not isinstance(pos, dict):
+            continue
+        sym = _position_symbol(pos)
+        qty = _position_qty(pos)
+        if sym and qty is not None and qty > 0:
+            out.append((sym, qty))
+    return out
 
 
 def next_client_order_id(state: dict, state_path: Path, commit8: str) -> str:
@@ -274,7 +378,7 @@ def next_client_order_id(state: dict, state_path: Path, commit8: str) -> str:
     return f"mf1.{commit8}.{state['seq']}"
 
 
-def place_order(
+def _submit_order(
     api_url: str,
     headers: dict,
     commit8: str,
@@ -284,7 +388,6 @@ def place_order(
     side: str,
     size_field: str,
     size_value: Decimal,
-    opens_short: bool = False,
 ) -> dict:
     client_order_id = next_client_order_id(state, state_path, commit8)
     payload = {
@@ -315,12 +418,9 @@ def place_order(
         log(f"{symbol}: order {client_order_id} rate limited (429); sleeping {wait_s:.1f}s then skipping symbol")
         result["rate_limited"] = True
         time.sleep(wait_s)
-    elif status in (400, 403, 422) and opens_short:
-        state["short_rejected"] = True
-        log(f"{symbol}: venue rejected short order ({client_order_id}) status={status} body={body[:200]}; short_rejected flag set, staying long/flat only")
-        result["short_rejected"] = True
     else:
         log(f"{symbol}: order {side} {size_field}={payload[size_field]} id={client_order_id} failed status={status} body={body[:300]}")
+    result["body"] = body
     state["last_action"] = {
         "ts": utc_now(),
         "symbol": symbol,
@@ -333,6 +433,47 @@ def place_order(
     }
     save_state(state_path, state)
     return result
+
+
+def place_order(
+    api_url: str,
+    headers: dict,
+    commit8: str,
+    state: dict,
+    state_path: Path,
+    symbol: str,
+    side: str,
+    size_field: str,
+    size_value: Decimal,
+) -> dict:
+    result = _submit_order(
+        api_url, headers, commit8, state, state_path,
+        symbol, side, size_field, size_value,
+    )
+    body = result.pop("body", "") or ""
+    if result["ok"] or result["status"] != 422:
+        return result
+    reason, max_qty = parse_refusal(body)
+    if reason != "volume_cap":
+        return result
+    clamped = volume_cap_clamp(max_qty)
+    if clamped is None:
+        log(f"{symbol}: volume_cap refusal without a positive max_qty (max_qty={max_qty!r}); not retrying")
+        return result
+    log(
+        f"{symbol}: volume_cap refusal on {result['client_order_id']} "
+        f"(max_qty={max_qty}); clamping order to qty={dec_str(clamped)} (0.95*max_qty) "
+        f"side={side} and retrying once"
+    )
+    retry = _submit_order(
+        api_url, headers, commit8, state, state_path,
+        symbol, side, "qty", clamped,
+    )
+    retry.pop("body", None)
+    retry["volume_cap_clamped"] = True
+    retry["max_qty"] = str(max_qty)
+    retry["clamped_qty"] = dec_str(clamped)
+    return retry
 
 
 # --------------------------------------------------------------------------
@@ -387,10 +528,47 @@ def main() -> int:
         log(f"account: equity unavailable or non-positive (equity={equity})")
         return 1
     bp = account.get("buying_power") if isinstance(account, dict) else None
-    sbp = account.get("short_buying_power") if isinstance(account, dict) else None
-    log(f"account: equity={dec_str(equity)} buying_power={bp} short_buying_power={sbp}")
+    log(f"account: equity={dec_str(equity)} buying_power={bp}")
 
     state = load_state(state_file)
+    start_equity = ensure_start_equity(state, equity)
+    save_state(state_file, state)
+    log(f"take-profit: start_equity={dec_str(start_equity)} equity={dec_str(equity)} tp_done={bool(state.get('tp_done', False))}")
+
+    tp_action = take_profit_decision(equity, start_equity, bool(state.get("tp_done", False)))
+    if tp_action == "latched":
+        log("take-profit: latch already set (tp_done=true); staying in cash, no orders placed")
+        return 0
+    if tp_action == "flatten":
+        trigger = start_equity * TAKE_PROFIT_TRIGGER
+        log(f"take-profit: equity={dec_str(equity)} >= trigger={dec_str(trigger)}; flattening all open positions")
+        status, _, body = http_request("GET", f"{api_url}/v1/positions", headers=headers)
+        if status != 200:
+            log(f"take-profit: GET /v1/positions failed status={status} body={body[:200]}; not latching")
+            return 1
+        try:
+            positions_payload = json.loads(body)
+        except Exception as exc:
+            log(f"take-profit: positions JSON parse failed: {exc}; not latching")
+            return 1
+        positions = open_positions(positions_payload)
+        all_ok = True
+        for pos_symbol, pos_qty in positions:
+            res = place_order(
+                api_url, headers, commit8, state, state_file, pos_symbol,
+                "sell", "qty", pos_qty,
+            )
+            if not res.get("ok"):
+                all_ok = False
+                log(f"take-profit: flatten sell failed for {pos_symbol} qty={dec_str(pos_qty)} status={res.get('status')}")
+        if not all_ok:
+            log("take-profit: at least one flatten order failed; tp_done stays false so the next run retries")
+            return 1
+        state["tp_done"] = True
+        save_state(state_file, state)
+        log(f"take-profit: flattened {len(positions)} position(s); tp_done=true; staying in cash")
+        return 0
+
     threshold = equity * TRADE_THRESHOLD_FRACTION
 
     for symbol in symbols:
@@ -404,12 +582,12 @@ def main() -> int:
             continue
 
         signal = compute_signal(closes)
+        if signal is None:
+            log(f"{symbol}: no signal; skipping")
+            continue
         price = closes[-1]
         if price <= 0:
             log(f"{symbol}: invalid last price {price}; skipping")
-            continue
-        if signal == "flat":
-            log(f"{symbol}: fast==slow neutral signal; holding")
             continue
 
         status, _, body = http_request("GET", f"{api_url}/v1/positions", headers=headers)
@@ -423,79 +601,43 @@ def main() -> int:
             continue
         qty = position_qty_for_symbol(positions_payload, symbol)
         current_notional = qty * price
+        target = target_notional(signal, equity)
 
-        short_rejected = bool(state.get("short_rejected", False))
-        if signal == "long":
-            target = equity * TARGET_FRACTION
-        elif short_rejected:
-            target = Decimal("0")
-            log(f"{symbol}: short signal but short_rejected flag is set; staying long/flat")
-        else:
-            target = -(equity * TARGET_FRACTION)
-
-        diff = target - current_notional
         log(
             f"{symbol}: signal={signal} price={dec_str(price)} qty={dec_str(qty)} "
             f"current_notional={dec_str(current_notional)} target={dec_str(target)}"
         )
+
+        if target == 0:
+            # Short or flat on a cash-only venue: flatten any long, stay in cash.
+            if qty > 0:
+                place_order(
+                    api_url, headers, commit8, state, state_file, symbol,
+                    "sell", "qty", qty,
+                )
+            else:
+                log(f"{symbol}: signal={signal}; target=0 and no long position; staying in cash")
+            continue
+
+        diff = target - current_notional
         if abs(diff) <= threshold:
             log(f"{symbol}: within threshold ({dec_str(threshold)}); holding")
             continue
 
-        if target > 0:
-            if current_notional < target:
-                place_order(
-                    api_url, headers, commit8, state, state_file, symbol,
-                    "buy", "notional", diff,
-                )
-            else:
-                reduce_qty = min(qty, (current_notional - target) / price) if qty > 0 else Decimal("0")
-                if reduce_qty <= 0:
-                    log(f"{symbol}: no held qty to reduce; holding")
-                    continue
-                place_order(
-                    api_url, headers, commit8, state, state_file, symbol,
-                    "sell", "qty", reduce_qty,
-                )
-        elif target < 0:
-            if current_notional > 0:
-                # Close the long first, then open the short.
-                res = place_order(
-                    api_url, headers, commit8, state, state_file, symbol,
-                    "sell", "qty", qty,
-                )
-                if res.get("rate_limited") or not res.get("ok"):
-                    continue
-                place_order(
-                    api_url, headers, commit8, state, state_file, symbol,
-                    "sell", "notional", abs(target), opens_short=True,
-                )
-            elif current_notional == 0:
-                place_order(
-                    api_url, headers, commit8, state, state_file, symbol,
-                    "sell", "notional", abs(target), opens_short=True,
-                )
-            elif abs(current_notional) < abs(target):
-                place_order(
-                    api_url, headers, commit8, state, state_file, symbol,
-                    "sell", "notional", abs(diff), opens_short=True,
-                )
-            else:
-                reduce_qty = min(abs(qty), abs(diff) / price) if qty < 0 else Decimal("0")
-                if reduce_qty <= 0:
-                    log(f"{symbol}: no short qty to reduce; holding")
-                    continue
-                place_order(
-                    api_url, headers, commit8, state, state_file, symbol,
-                    "buy", "qty", reduce_qty,
-                )
+        if diff > 0:
+            place_order(
+                api_url, headers, commit8, state, state_file, symbol,
+                "buy", "notional", diff,
+            )
         else:
-            # target == 0 (short_rejected fallback): flatten any long
-            if current_notional > 0 and qty > 0:
-                place_order(
-                    api_url, headers, commit8, state, state_file, symbol,
-                    "sell", "qty", qty,
-                )
+            reduce_qty = min(qty, (current_notional - target) / price) if qty > 0 else Decimal("0")
+            if reduce_qty <= 0:
+                log(f"{symbol}: no held qty to reduce; holding")
+                continue
+            place_order(
+                api_url, headers, commit8, state, state_file, symbol,
+                "sell", "qty", reduce_qty,
+            )
 
     log("run complete")
     return 0

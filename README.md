@@ -2,8 +2,12 @@
 
 Entry for make.fun's **predicted-crypto-race-01**: a paper-trading crypto momentum bot that races a live
 trading bot on predicted.gg for 24 hours. It trades BTC-USD, ETH-USD and SOL-USD on 5-minute Coinbase
-candles (12/48 simple moving average crossover, always long or short at 20% of equity) through the
-predicted.gg paper trading API, and every order it sends is tagged with a `mf1.<commit8>.<n>` client order id.
+candles using a 12/48 simple moving average crossover. The venue is a cash-only spot venue, so the bot is
+long-only: a long signal targets +20% of equity per symbol, while a short or flat signal flattens any long
+and stays in cash. It exits at a small take-profit (equity >= starting equity * 1.0005 flattens every
+position, sets a latch in state, and thereafter stays in cash without placing further orders). Orders
+refused for exceeding the per-minute volume cap are retried once at 95% of the venue's `details.max_qty`;
+every order it sends is tagged with a `mf1.<commit8>.<n>` client order id.
 
 [![make.fun · predicted-crypto-race-01](https://make.fun/badge/predicted-crypto-race-01.svg)](https://make.fun/bounty/predicted-crypto-race-01?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-race-01)
 [![rank](https://make.fun/badge/predicted-crypto-race-01/jade-pulse7/predicted-flow-bot/rank.svg)](https://make.fun/bounty/predicted-crypto-race-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-race-01)
@@ -41,18 +45,22 @@ Live bot, one pass over the symbols per invocation (run it from cron), Python 3.
 Order ids are `mf1.<commit8>.<seq>`; `seq` is incremented and persisted before each POST so ids never
 repeat. HTTP 429 is handled by sleeping `Retry-After` integer seconds (non-integer or missing values fall
 back to 5s, capped at 30s) and skipping that symbol for the run.
-If the venue rejects short orders, the bot sets a flag in state and stays long/flat only.
+A 422 refusal with `details.reason == "volume_cap"` and a positive `details.max_qty` is retried once as a
+quantity order for `0.95 * max_qty` with the side unchanged; the retry is never repeated for that call.
 
 ## Tests
 
-The moving-average signal rule (`compute_signal` in `python/bot.py`) has an offline,
-deterministic test suite using only the Python standard library:
+Two offline, deterministic suites using only the Python standard library:
 
     python3 tests/test_bot.py
+    python3 tests/test_capt.py
 
-It checks the three signal regimes (rising closes -> `long`, falling closes -> `short`,
-perfectly flat closes -> neutral `flat`), that fewer than `SLOW_WINDOW` (48) closes yield
-`None`, and that only the trailing 12/48 closes are used. Exit code 0 and a one-line
-`PASS n/n tests: ...` summary on success; non-zero on failure.
+`tests/test_bot.py` checks the moving-average signal rules (rising closes -> `long`, falling closes ->
+`short`, perfectly flat closes -> neutral `flat`, fewer than `SLOW_WINDOW` (48) closes -> `None`, and
+trailing 12/48 slicing). `tests/test_capt.py` checks the volume-cap clamp (`0.95 * max_qty`, rejects
+non-positive values), the take-profit latch decision (below threshold keeps trading, at/above
+`start_equity * 1.0005` flattens and latches, latched places no orders), long-only target sizing, and the
+single volume-cap retry via a stubbed HTTP layer. Each prints one `PASS n/n tests: ...` line and exits
+non-zero on failure.
 
 Paper trading only. No real money.
