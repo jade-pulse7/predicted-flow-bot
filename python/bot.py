@@ -33,7 +33,7 @@ import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_DOWN
 from pathlib import Path
 
 COINBASE_CANDLES_URL = (
@@ -51,6 +51,7 @@ TARGET_FRACTION = Decimal("0.20")
 TRADE_THRESHOLD_FRACTION = Decimal("0.10")
 VOLUME_CAP_FRACTION = Decimal("0.95")
 TAKE_PROFIT_TRIGGER = Decimal("1.0005")
+QTY_INCREMENT = Decimal("0.00000001")
 HTTP_TIMEOUT = 20
 
 
@@ -190,6 +191,51 @@ def volume_cap_clamp(max_qty):
         return None
     clamped = cap * VOLUME_CAP_FRACTION
     return clamped if clamped > 0 else None
+
+
+def qty_increment_floor(qty, increment=QTY_INCREMENT) -> Decimal:
+    """Floor qty DOWN to a multiple of increment (ROUND_DOWN); never rounds up.
+
+    0 is returned when qty is non-positive, non-finite, unparseable, or below a
+    single increment, so callers can skip sending an empty quantity order.
+    """
+    try:
+        step = Decimal(str(increment))
+        if not step.is_finite() or step <= 0:
+            step = QTY_INCREMENT
+    except (InvalidOperation, ValueError, TypeError):
+        step = QTY_INCREMENT
+    try:
+        value = Decimal(str(qty))
+    except (InvalidOperation, ValueError, TypeError):
+        return Decimal("0")
+    if not value.is_finite() or value <= 0:
+        return Decimal("0")
+    floored = (value / step).to_integral_value(rounding=ROUND_DOWN) * step
+    return floored if floored > 0 else Decimal("0")
+
+
+def parse_refusal_increment(body: str):
+    """Extract details.increment as a positive Decimal from a refusal, else None."""
+    try:
+        data = json.loads(body)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    details = data.get("details")
+    if not isinstance(details, dict):
+        return None
+    raw = details.get("increment")
+    if raw is None:
+        return None
+    try:
+        inc = Decimal(str(raw))
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+    if not inc.is_finite() or inc <= 0:
+        return None
+    return inc
 
 
 def parse_refusal(body: str):
@@ -468,19 +514,28 @@ def place_order(
     if clamped is None:
         log(f"{symbol}: volume_cap refusal without a positive max_qty (max_qty={max_qty!r}); not retrying")
         return result
+    increment = parse_refusal_increment(body) or QTY_INCREMENT
+    retry_qty = qty_increment_floor(clamped, increment)
+    if retry_qty <= 0:
+        log(
+            f"{symbol}: volume_cap clamp qty={dec_str(clamped)} floors to 0 at "
+            f"increment={dec_str(increment)}; not retrying"
+        )
+        return result
     log(
         f"{symbol}: volume_cap refusal on {result['client_order_id']} "
-        f"(max_qty={max_qty}); clamping order to qty={dec_str(clamped)} (0.95*max_qty) "
+        f"(max_qty={max_qty}); clamping order to qty={dec_str(retry_qty)} "
+        f"(0.95*max_qty floored to increment={dec_str(increment)}) "
         f"side={side} and retrying once"
     )
     retry = _submit_order(
         api_url, headers, commit8, state, state_path,
-        symbol, side, "qty", clamped,
+        symbol, side, "qty", retry_qty,
     )
     retry.pop("body", None)
     retry["volume_cap_clamped"] = True
     retry["max_qty"] = str(max_qty)
-    retry["clamped_qty"] = dec_str(clamped)
+    retry["clamped_qty"] = dec_str(retry_qty)
     return retry
 
 
@@ -567,13 +622,18 @@ def main() -> int:
             return 0
         all_ok = True
         for pos_symbol, pos_qty in positions:
+            sell_qty = qty_increment_floor(pos_qty)
+            if sell_qty <= 0:
+                all_ok = False
+                log(f"take-profit: flatten sell skipped for {pos_symbol} qty={dec_str(pos_qty)} floors to 0")
+                continue
             res = place_order(
                 api_url, headers, commit8, state, state_file, pos_symbol,
-                "sell", "qty", pos_qty,
+                "sell", "qty", sell_qty,
             )
             if not res.get("ok"):
                 all_ok = False
-                log(f"take-profit: flatten sell failed for {pos_symbol} qty={dec_str(pos_qty)} status={res.get('status')}")
+                log(f"take-profit: flatten sell failed for {pos_symbol} qty={dec_str(sell_qty)} status={res.get('status')}")
         if not all_ok:
             log("take-profit: at least one flatten order failed; tp_done stays false so the next run retries")
             return 1
@@ -647,7 +707,8 @@ def main() -> int:
                 "buy", "notional", diff,
             )
         else:
-            reduce_qty = min(qty, (current_notional - target) / price) if qty > 0 else Decimal("0")
+            raw_reduce_qty = min(qty, (current_notional - target) / price) if qty > 0 else Decimal("0")
+            reduce_qty = qty_increment_floor(raw_reduce_qty)
             if reduce_qty <= 0:
                 log(f"{symbol}: no held qty to reduce; holding")
                 continue

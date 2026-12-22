@@ -55,6 +55,49 @@ def test_volume_cap_clamp():
     return "qty = 0.95 * max_qty"
 
 
+def test_qty_increment_floor():
+    assert bot.qty_increment_floor("0.202174592", "0.00000001") == Decimal("0.20217459")
+    assert bot.qty_increment_floor(Decimal("0.202174592")) == Decimal("0.20217459")
+    assert bot.qty_increment_floor("0.7460899575") == Decimal("0.74608995")
+    assert bot.qty_increment_floor("5") == Decimal("5")
+    assert bot.qty_increment_floor("0.12345", "0.001") == Decimal("0.123")
+    return "0.202174592 @1e-8 -> 0.20217459"
+
+
+def test_qty_increment_floor_tiny_is_zero():
+    assert bot.qty_increment_floor("0.000000001", "0.00000001") == Decimal("0")
+    assert bot.qty_increment_floor("0.0000000099") == Decimal("0")
+    assert bot.qty_increment_floor("0") == Decimal("0")
+    assert bot.qty_increment_floor("-1") == Decimal("0")
+    assert bot.qty_increment_floor("garbage") == Decimal("0")
+    return "below one step / non-positive -> 0"
+
+
+def test_qty_increment_floor_never_rounds_up():
+    step = Decimal("0.00000001")
+    for raw in ("0.202174592", "0.202174599", "0.999999999", "1.23456789123", "0.000000019"):
+        value = Decimal(raw)
+        floored = bot.qty_increment_floor(value, step)
+        assert floored <= value, (raw, floored)
+        assert floored % step == 0, (raw, floored)
+        assert value - floored < step, (raw, floored)
+    return "floor <= qty, multiple of step, gap < step"
+
+
+def test_parse_refusal_increment():
+    with_inc = json.dumps({
+        "code": "order_refused",
+        "details": {"increment": "0.00000001", "reason": "qty_increment"},
+        "message": "ETH-USD trades in steps of 0.00000001.",
+    })
+    assert bot.parse_refusal_increment(with_inc) == Decimal("0.00000001")
+    assert bot.parse_refusal_increment(VOLUME_CAP_BODY) is None
+    assert bot.parse_refusal_increment("") is None
+    assert bot.parse_refusal_increment(json.dumps({"details": {"increment": "0"}})) is None
+    assert bot.parse_refusal_increment(json.dumps({"details": {"increment": "x"}})) is None
+    return "details.increment parsed when positive"
+
+
 def test_volume_cap_clamp_rejects_nonpositive():
     assert bot.volume_cap_clamp("0") is None
     assert bot.volume_cap_clamp("-5") is None
@@ -147,12 +190,39 @@ def test_place_order_volume_cap_retries_once_as_qty():
     assert first["notional"] == "500"
     assert first["side"] == "buy"
     assert second["side"] == "buy"
-    assert second["qty"] == "0.7460899575", second
+    assert second["qty"] == "0.74608995", second
     assert "notional" not in second, second
     assert first["client_order_id"] == "mf1.deadbeef.1"
     assert second["client_order_id"] == "mf1.deadbeef.2"
     assert saved["seq"] == 2, saved["seq"]
-    return "one retry at 0.95*max_qty as qty, side kept"
+    return "one retry at 0.95*max_qty floored to 1e-8 as qty, side kept"
+
+
+def test_place_order_volume_cap_retry_uses_refusal_increment():
+    body = json.dumps({
+        "code": "order_refused",
+        "details": {"max_qty": "0.78535785", "reason": "volume_cap", "increment": "0.0001"},
+        "message": "volume cap",
+    })
+    result, calls, saved = _stub_place_order([(422, body), (200, "{}")])
+    assert result["ok"] is True, result
+    assert len(calls) == 2, len(calls)
+    assert calls[1]["payload"]["qty"] == "0.746", calls[1]["payload"]
+    assert result["clamped_qty"] == "0.746", result
+    return "retry floored to details.increment"
+
+
+def test_place_order_volume_cap_floors_to_zero_no_retry():
+    body = json.dumps({
+        "code": "order_refused",
+        "details": {"max_qty": "0.000000005", "reason": "volume_cap"},
+        "message": "volume cap",
+    })
+    result, calls, saved = _stub_place_order([(422, body), (200, "{}")])
+    assert result["ok"] is False, result
+    assert len(calls) == 1, len(calls)
+    assert saved["seq"] == 1, saved["seq"]
+    return "floored qty 0 -> no retry"
 
 
 def test_place_order_does_not_retry_twice():
@@ -349,15 +419,52 @@ def test_main_flatten_volume_cap_retry_math():
     assert code == 0, code
     assert len(calls) == 2, calls
     assert calls[0]["side"] == "sell" and calls[0]["qty"] == "5", calls[0]
-    assert calls[1]["side"] == "sell" and calls[1]["qty"] == "0.7460899575", calls[1]
+    assert calls[1]["side"] == "sell" and calls[1]["qty"] == "0.74608995", calls[1]
     assert calls[0]["client_order_id"] == "mf1.deadbeef.1", calls[0]
     assert calls[1]["client_order_id"] == "mf1.deadbeef.2", calls[1]
     assert saved["tp_done"] is True, saved
     return "flatten sell retried once at 0.95*max_qty, then latched"
 
 
+def test_main_flatten_qty_floored_to_increment():
+    state = {"seq": 0, "start_equity": "1000", "tp_done": False}
+    open_longs = [{"symbol": "ETH-USD", "qty": "0.123456789", "side": "long"}]
+    code, orders, logs, saved = _run_main("1000.50", [open_longs, []], state=state)
+    assert code == 0, code
+    assert [(o["symbol"], o["side"], o["qty"]) for o in orders] == [
+        ("ETH-USD", "sell", "0.12345678")
+    ], orders
+    assert saved["tp_done"] is True, saved
+    return "flatten qty floored to 1e-8"
+
+
+def test_main_reduce_qty_floored_to_increment():
+    qty = Decimal("0.500000009")
+    price = Decimal("823")  # last close of FALLING_CANDLES
+    equity = Decimal("1000")
+    target = bot.target_notional(equity)
+    raw_reduce = (qty * price - target) / price
+    expected = bot.dec_str(bot.qty_increment_floor(raw_reduce))
+    positions = [[{"symbol": "BTC-USD", "qty": str(qty), "side": "long"}]]
+    code, orders, logs, saved = _run_main("1000", positions, state=None)
+    assert code == 0, code
+    reduce_orders = [o for o in orders if o["symbol"] == "BTC-USD" and o["side"] == "sell"]
+    assert len(reduce_orders) == 1, orders
+    assert reduce_orders[0]["qty"] == expected, reduce_orders[0]
+    assert reduce_orders[0]["qty"] != str(qty), reduce_orders[0]
+    return f"reduce qty floored to {expected}"
+
+
+def _run_main_stub_placeholder():
+    pass
+
+
 TESTS = [
     ("volume_cap_clamp", test_volume_cap_clamp),
+    ("qty_increment_floor", test_qty_increment_floor),
+    ("qty_increment_floor_tiny_is_zero", test_qty_increment_floor_tiny_is_zero),
+    ("qty_increment_floor_never_rounds_up", test_qty_increment_floor_never_rounds_up),
+    ("parse_refusal_increment", test_parse_refusal_increment),
     ("volume_cap_clamp_rejects_nonpositive", test_volume_cap_clamp_rejects_nonpositive),
     ("parse_refusal", test_parse_refusal),
     ("target_notional_always_long", test_target_notional_always_long),
@@ -366,6 +473,8 @@ TESTS = [
     ("take_profit_latched_places_no_orders", test_take_profit_latched_places_no_orders),
     ("start_equity_recorded_first_time_only", test_start_equity_recorded_first_time_only),
     ("place_order_volume_cap_retries_once_as_qty", test_place_order_volume_cap_retries_once_as_qty),
+    ("place_order_volume_cap_retry_uses_refusal_increment", test_place_order_volume_cap_retry_uses_refusal_increment),
+    ("place_order_volume_cap_floors_to_zero_no_retry", test_place_order_volume_cap_floors_to_zero_no_retry),
     ("place_order_does_not_retry_twice", test_place_order_does_not_retry_twice),
     ("place_order_cash_only_is_not_retried", test_place_order_cash_only_is_not_retried),
     ("main_always_long_even_when_signal_is_short", test_main_always_long_even_when_signal_is_short),
