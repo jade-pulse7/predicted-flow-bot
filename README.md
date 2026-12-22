@@ -3,11 +3,14 @@
 Entry for make.fun's **predicted-crypto-race-01**: a paper-trading crypto momentum bot that races a live
 trading bot on predicted.gg for 24 hours. It trades BTC-USD, ETH-USD and SOL-USD on 5-minute Coinbase
 candles using a 12/48 simple moving average crossover. The venue is a cash-only spot venue, so the bot is
-long-only: a long signal targets +20% of equity per symbol, while a short or flat signal flattens any long
-and stays in cash. It exits at a small take-profit (equity >= starting equity * 1.0005 flattens every
-position, sets a latch in state, and thereafter stays in cash without placing further orders). Orders
-refused for exceeding the per-minute volume cap are retried once at 95% of the venue's `details.max_qty`;
-every order it sends is tagged with a `mf1.<commit8>.<n>` client order id.
+long-only: it always keeps the take-profit latch open and targets +20% of equity per symbol across all
+three symbols (the MA direction is logged as context only). It exits at a fee-aware take-profit latch:
+when equity >= starting equity * 1.0015 (+0.15% of starting equity) it flattens every position, sets a
+latch in state, and thereafter stays in cash without placing further orders. The trigger clears the venue's
+0.1%-per-side fill fee: the exit fill on a ~60% basket costs about 0.001 * (equity * 0.20 * 3) = +0.06% of
+equity (~$60 on $100k), so latching at +0.15% (~$150 on $100k) leaves roughly +$90 after the exit fee.
+Orders refused for exceeding the per-minute volume cap are retried once at 95% of the venue's
+`details.max_qty`; every order it sends is tagged with a `mf1.<commit8>.<n>` client order id.
 
 [![make.fun · predicted-crypto-race-01](https://make.fun/badge/predicted-crypto-race-01.svg)](https://make.fun/bounty/predicted-crypto-race-01?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-race-01)
 [![rank](https://make.fun/badge/predicted-crypto-race-01/jade-pulse7/predicted-flow-bot/rank.svg)](https://make.fun/bounty/predicted-crypto-race-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-race-01)
@@ -59,8 +62,9 @@ Two offline, deterministic suites using only the Python standard library:
 `short`, perfectly flat closes -> neutral `flat`, fewer than `SLOW_WINDOW` (48) closes -> `None`, and
 trailing 12/48 slicing). `tests/test_capt.py` checks the volume-cap clamp (`0.95 * max_qty`, rejects
 non-positive values), the take-profit latch decision (below threshold keeps trading, at/above
-`start_equity * 1.0005` flattens and latches, latched places no orders), long-only target sizing, and the
-single volume-cap retry via a stubbed HTTP layer. Each prints one `PASS n/n tests: ...` line and exits
-non-zero on failure.
+`start_equity * 1.0015` flattens and latches, latched places no orders), that the trigger is strictly above
+the round-trip fee drag `1 + 2 * 0.001 * TARGET_FRACTION * 3` with `expected_exit_fee` = `0.001 * (equity *
+TARGET_FRACTION * number_of_symbols)`, long-only target sizing, and the single volume-cap retry via a stubbed
+HTTP layer. Each prints one `PASS n/n tests: ...` line and exits non-zero on failure.
 
 Paper trading only. No real money.

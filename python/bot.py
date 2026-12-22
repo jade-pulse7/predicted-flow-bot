@@ -10,8 +10,12 @@ latch is open it is always long, targeting TARGET_FRACTION * equity in each
 symbol. The 12/48 SMA is still computed and logged, as context only. Orders
 above the venue's per-minute volume cap are retried once at 95% of the
 reported max_qty, so the small permitted ticks accumulate the position across
-runs. A take-profit latch flattens everything once equity reaches +0.05% over
-the starting equity, and the bot then stays in cash and places no orders.
+runs. A take-profit latch flattens everything once equity reaches +0.15% over
+the starting equity, and the bot then stays in cash and places no orders. The
+trigger is set above the round-trip fee drag: predicted.gg charges 0.1% of
+notional per fill, so exiting a basket sized TARGET_FRACTION * equity in each of
+3 symbols costs about 0.001 * equity * 0.20 * 3 = +0.06% of equity. Latching at
++0.15% leaves roughly +0.09% after the exit fee instead of a losing day.
 
 Env vars:
   CT_API_KEY          Bearer token for https://api.predicted.gg (required)
@@ -50,7 +54,13 @@ MAX_CLOSES = 120
 TARGET_FRACTION = Decimal("0.20")
 TRADE_THRESHOLD_FRACTION = Decimal("0.10")
 VOLUME_CAP_FRACTION = Decimal("0.95")
-TAKE_PROFIT_TRIGGER = Decimal("1.0005")
+# predicted.gg charges 0.1% of notional per fill. With TARGET_FRACTION=0.20
+# across 3 symbols the basket is ~60% of equity, so the exit fill alone costs
+# ~0.001 * 0.20 * 3 = +0.06% of equity (~$60 on $100k). A 1.0005 trigger (+$50)
+# would exit into a net loss, so latch at 1.0015 (+$150 on $100k) instead:
+# ~+$150 - ~$60 exit fee = ~+$90 net.
+TAKE_PROFIT_TRIGGER = Decimal("1.0015")
+FEE_RATE = Decimal("0.001")  # per-side fee as a fraction of notional
 QTY_INCREMENT = Decimal("0.00000001")
 HTTP_TIMEOUT = 20
 
@@ -176,6 +186,19 @@ def target_notional(equity: Decimal, tp_done: bool = False) -> Decimal:
     if tp_done:
         return Decimal("0")
     return equity * TARGET_FRACTION
+
+
+def expected_exit_fee(equity: Decimal, number_of_symbols: int) -> Decimal:
+    """Expected cost of flattening the basket at the 0.1%-per-side venue fee.
+
+    Each symbol holds TARGET_FRACTION * equity of notional, and the exit fill
+    is charged FEE_RATE (0.001) of that notional:
+        exit fee = 0.001 * (equity * TARGET_FRACTION * number_of_symbols)
+    e.g. $100k equity, 3 symbols -> 0.001 * (100000 * 0.20 * 3) = $60.
+    """
+    if number_of_symbols <= 0 or equity <= 0:
+        return Decimal("0")
+    return FEE_RATE * (equity * TARGET_FRACTION * Decimal(number_of_symbols))
 
 
 def volume_cap_clamp(max_qty):
@@ -604,7 +627,11 @@ def main() -> int:
         return 0
     if tp_action == "flatten":
         trigger = start_equity * TAKE_PROFIT_TRIGGER
-        log(f"take-profit: equity={dec_str(equity)} >= trigger={dec_str(trigger)}; flattening all open positions")
+        exit_fee = expected_exit_fee(start_equity, len(symbols))
+        log(
+            f"take-profit: equity={dec_str(equity)} >= trigger={dec_str(trigger)} "
+            f"expected_exit_fee={dec_str(exit_fee)}; flattening all open positions"
+        )
         status, _, body = http_request("GET", f"{api_url}/v1/positions", headers=headers)
         if status != 200:
             log(f"take-profit: GET /v1/positions failed status={status} body={body[:200]}; not latching")

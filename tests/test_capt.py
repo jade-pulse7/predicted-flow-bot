@@ -126,18 +126,33 @@ def test_target_notional_always_long():
 
 def test_take_profit_below_threshold_keeps_trading():
     start = Decimal("100")
-    assert bot.take_profit_decision(Decimal("100.04"), start, False) == "trade"
+    assert bot.take_profit_decision(Decimal("100.14"), start, False) == "trade"
     assert bot.take_profit_decision(Decimal("100"), start, False) == "trade"
     assert bot.take_profit_decision(Decimal("90"), start, False) == "trade"
     assert bot.take_profit_decision(Decimal("100.5"), None, False) == "trade"
-    return "below start*1.0005 -> trade"
+    return "below start*1.0015 -> trade"
 
 
 def test_take_profit_at_threshold_flattens():
     start = Decimal("100")
-    assert bot.take_profit_decision(Decimal("100.05"), start, False) == "flatten"
+    assert bot.take_profit_decision(Decimal("100.15"), start, False) == "flatten"
     assert bot.take_profit_decision(Decimal("110"), start, False) == "flatten"
-    return "at/above start*1.0005 -> flatten"
+    return "at/above start*1.0015 -> flatten"
+
+
+def test_take_profit_trigger_is_fee_safe():
+    # Round-trip fee drag on a 3-symbol basket: 2 * 0.001 * TARGET_FRACTION * 3.
+    # The trigger must clear both sides so the latch cannot exit into a net loss.
+    fee_drag = Decimal("2") * bot.FEE_RATE * bot.TARGET_FRACTION * Decimal("3")
+    assert bot.TARGET_FRACTION == Decimal("0.20"), bot.TARGET_FRACTION
+    assert bot.TAKE_PROFIT_TRIGGER == Decimal("1.0015"), bot.TAKE_PROFIT_TRIGGER
+    assert bot.TAKE_PROFIT_TRIGGER > Decimal("1") + fee_drag, (bot.TAKE_PROFIT_TRIGGER, fee_drag)
+    assert fee_drag == Decimal("0.0012"), fee_drag
+    # Expected exit fee = 0.001 * (equity * TARGET_FRACTION * number_of_symbols).
+    assert bot.expected_exit_fee(Decimal("100000"), 3) == Decimal("60.00000")
+    assert bot.expected_exit_fee(Decimal("1000"), 3) == Decimal("0.600000")
+    assert bot.expected_exit_fee(Decimal("1000"), 0) == Decimal("0")
+    return "trigger 1.0015 > 1 + 0.0012 fee drag; exit fee on 100k/3 = 60"
 
 
 def test_take_profit_latched_places_no_orders():
@@ -322,13 +337,13 @@ def test_main_always_long_even_when_signal_is_short():
 
 def test_main_latch_below_threshold_keeps_trading():
     state = {"seq": 0, "start_equity": "1000", "tp_done": False}
-    code, orders, logs, saved = _run_main("1000.49", [[]], state=state)
+    code, orders, logs, saved = _run_main("1001.49", [[]], state=state)
     assert code == 0, code
     assert len(orders) == 3, orders
     assert all(o["side"] == "buy" for o in orders), orders
     assert saved["tp_done"] is False, saved
     assert saved["start_equity"] == "1000", saved["start_equity"]
-    return "+0.049% -> still trading"
+    return "+0.149% -> still trading"
 
 
 def test_main_at_threshold_flattens_and_latches():
@@ -337,15 +352,16 @@ def test_main_at_threshold_flattens_and_latches():
         {"symbol": "BTC-USD", "qty": "0.05", "side": "long"},
         {"symbol": "ETH-USD", "qty": "0.20", "side": "long"},
     ]
-    code, orders, logs, saved = _run_main("1000.50", [open_longs, []], state=state)
+    code, orders, logs, saved = _run_main("1001.50", [open_longs, []], state=state)
     assert code == 0, code
     assert len(orders) == 2, orders
     assert [(o["symbol"], o["side"], o["qty"]) for o in orders] == [
         ("BTC-USD", "sell", "0.05"), ("ETH-USD", "sell", "0.2")
     ], orders
     assert "flattening all open positions" in logs, logs
+    assert "expected_exit_fee=0.6" in logs, logs
     assert saved["tp_done"] is True, saved
-    return "+0.05% -> sell full qty, tp_done=true"
+    return "+0.15% -> sell full qty, tp_done=true"
 
 
 def test_main_latched_places_no_orders():
@@ -364,7 +380,7 @@ def test_main_flatten_volume_capped_retries_and_does_not_latch_until_flat():
     first = [{"symbol": "ETH-USD", "qty": "5", "side": "long"}]
     still_open = [{"symbol": "ETH-USD", "qty": "4.25", "side": "long"}]
     code, orders, logs, saved = _run_main(
-        "1001", [first, still_open], order_status=200, state=state
+        "1002", [first, still_open], order_status=200, state=state
     )
     # order_status is a single constant, so drive the 422 by hand below.
     assert code == 0, code
@@ -386,7 +402,7 @@ def test_main_flatten_volume_cap_retry_math():
 
     def fake_http_request(method, url, headers=None, payload=None, timeout=None):
         if "/v1/account" in url:
-            return 200, {}, json.dumps({"equity": "1000.5", "buying_power": "1000.5"})
+            return 200, {}, json.dumps({"equity": "1001.5", "buying_power": "1001.5"})
         if "/v1/positions" in url:
             body = positions.pop(0) if len(positions) > 1 else positions[0]
             return 200, {}, json.dumps({"positions": body})
@@ -429,7 +445,7 @@ def test_main_flatten_volume_cap_retry_math():
 def test_main_flatten_qty_floored_to_increment():
     state = {"seq": 0, "start_equity": "1000", "tp_done": False}
     open_longs = [{"symbol": "ETH-USD", "qty": "0.123456789", "side": "long"}]
-    code, orders, logs, saved = _run_main("1000.50", [open_longs, []], state=state)
+    code, orders, logs, saved = _run_main("1001.50", [open_longs, []], state=state)
     assert code == 0, code
     assert [(o["symbol"], o["side"], o["qty"]) for o in orders] == [
         ("ETH-USD", "sell", "0.12345678")
@@ -470,6 +486,7 @@ TESTS = [
     ("target_notional_always_long", test_target_notional_always_long),
     ("take_profit_below_threshold_keeps_trading", test_take_profit_below_threshold_keeps_trading),
     ("take_profit_at_threshold_flattens", test_take_profit_at_threshold_flattens),
+    ("take_profit_trigger_is_fee_safe", test_take_profit_trigger_is_fee_safe),
     ("take_profit_latched_places_no_orders", test_take_profit_latched_places_no_orders),
     ("start_equity_recorded_first_time_only", test_start_equity_recorded_first_time_only),
     ("place_order_volume_cap_retries_once_as_qty", test_place_order_volume_cap_retries_once_as_qty),
