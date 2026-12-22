@@ -1,0 +1,45 @@
+# predicted-crypto-race-01 — predicted-flow-bot
+
+Entry for make.fun's **predicted-crypto-race-01**: a paper-trading crypto momentum bot that races a live
+trading bot on predicted.gg for 24 hours. It trades BTC-USD, ETH-USD and SOL-USD on 5-minute Coinbase
+candles (12/48 simple moving average crossover, always long or short at 20% of equity) through the
+predicted.gg paper trading API, and every order it sends is tagged with a `mf1.<commit8>.<n>` client order id.
+
+[![make.fun · predicted-crypto-race-01](https://make.fun/badge/predicted-crypto-race-01.svg)](https://make.fun/bounty/predicted-crypto-race-01?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-race-01)
+[![rank](https://make.fun/badge/predicted-crypto-race-01/jade-pulse7/predicted-flow-bot/rank.svg)](https://make.fun/bounty/predicted-crypto-race-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-race-01)
+[![reward](https://make.fun/badge/predicted-crypto-race-01/jade-pulse7/predicted-flow-bot/reward.svg)](https://make.fun/bounty/predicted-crypto-race-01?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-race-01)
+
+## How to run
+
+Sandbox entrypoint (offline, no network, stdlib only):
+
+    python3 main.py
+
+It copies `PREDICTED.json` from `MAKEFUN_BOT_DIR` (default `/bot`) into `MAKEFUN_OUTPUT_DIR`
+(default `/output`), validating that the source exists and is valid UTF-8 JSON first. Exit code 0 on
+success, 1 with a one-line error on stderr otherwise.
+
+Live bot, one pass over the symbols per invocation (run it from cron), Python 3.13, stdlib only:
+
+    CT_API_KEY=<predicted.gg bearer token> \
+    RACE_COMMIT8=<8 hex chars of the submitted commit> \
+    PREDICTED_API_URL=https://api.predicted.gg \
+    STATE_FILE=/var/lib/predicted-flow-bot/state.json \
+    TRADE_SYMBOLS=BTC-USD,ETH-USD,SOL-USD \
+    GUARD_AFTER_ISO=2026-12-23T12:00:00Z \
+    python3 python/bot.py
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `CT_API_KEY` | — (required) | Bearer token for the predicted.gg API |
+| `RACE_COMMIT8` | — (required) | 8 hex chars of the submitted commit, used in `client_order_id` |
+| `PREDICTED_API_URL` | `https://api.predicted.gg` | API base URL |
+| `STATE_FILE` | `state.json` | JSON state: bounded closes per symbol, monotonic `seq`, last action |
+| `TRADE_SYMBOLS` | `BTC-USD,ETH-USD,SOL-USD` | Comma-separated symbols |
+| `GUARD_AFTER_ISO` | unset | ISO-8601 UTC deadline; after it the run prints a line and exits 0 without trading |
+
+Order ids are `mf1.<commit8>.<seq>`; `seq` is incremented and persisted before each POST so ids never
+repeat. HTTP 429 is handled by sleeping `Retry-After` (capped at 30s) and skipping that symbol for the run.
+If the venue rejects short orders, the bot sets a flag in state and stays long/flat only.
+
+Paper trading only. No real money.
